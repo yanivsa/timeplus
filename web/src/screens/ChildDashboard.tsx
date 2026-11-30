@@ -56,6 +56,9 @@ export const ChildDashboard: React.FC = () => {
   const [timerTick, setTimerTick] = useState(() => performance.now());
   const [screenSessionBusy, setScreenSessionBusy] = useState(false);
   const screenSessionBusyRef = useRef(false);
+  const sessionActionVersion = useRef(0);
+  const sessionPollInFlightRef = useRef(false);
+  const lastActiveSessionRef = useRef<string | null>(null);
   const [showTimeUpAlert, setShowTimeUpAlert] = useState(false);
   const alertedSessionRef = useRef<string | null>(null);
 
@@ -65,6 +68,7 @@ export const ChildDashboard: React.FC = () => {
   const loadDashboard = async () => {
     if (dashboardRefreshInFlightRef.current) return;
     dashboardRefreshInFlightRef.current = true;
+    const version = ++sessionActionVersion.current;
     try {
       const res = await apiRequest(`/api/child/dashboard?childId=${user?.id}`);
       setData(res);
@@ -73,8 +77,10 @@ export const ChildDashboard: React.FC = () => {
       setTasks(tasksRes.tasks || []);
 
       const sessionRes = await apiRequest('/api/child/screen-session');
-      setScreenSession(sessionRes || { activeSession: null, readyRequests: [] });
-      setScreenSessionLoadedAt(performance.now());
+      if (version === sessionActionVersion.current && !screenSessionBusyRef.current) {
+        setScreenSession(sessionRes || { activeSession: null, readyRequests: [] });
+        setScreenSessionLoadedAt(performance.now());
+      }
 
       // Check for celebration events
       const celebRes = await apiRequest(`/api/child/celebration?childId=${user?.id}`);
@@ -122,6 +128,24 @@ export const ChildDashboard: React.FC = () => {
       window.removeEventListener('pageshow', syncWhenForegrounded);
     };
   }, [user]);
+
+  useEffect(() => {
+    let disposed = false;
+    const interval = setInterval(async () => {
+      if (document.visibilityState !== 'visible' || dashboardRefreshInFlightRef.current || screenSessionBusyRef.current || sessionPollInFlightRef.current) return;
+      sessionPollInFlightRef.current = true;
+      const version = sessionActionVersion.current;
+      try {
+        const res = await apiRequest('/api/child/screen-session');
+        if (disposed || version !== sessionActionVersion.current || screenSessionBusyRef.current || dashboardRefreshInFlightRef.current) return;
+        if (lastActiveSessionRef.current && !res?.activeSession) void loadDashboard();
+        setScreenSession(res);
+        setScreenSessionLoadedAt(performance.now());
+      } catch { /* regular dashboard refresh retries */ }
+      finally { sessionPollInFlightRef.current = false; }
+    }, 10000);
+    return () => { disposed = true; clearInterval(interval); };
+  }, [user?.id]);
 
   useEffect(() => {
     const interval = setInterval(() => setTimerTick(performance.now()), 1000);
@@ -196,6 +220,7 @@ export const ChildDashboard: React.FC = () => {
   const handleStartSelfUsage = async () => {
     if (screenSessionBusyRef.current) return;
     screenSessionBusyRef.current = true;
+    sessionActionVersion.current++;
     setScreenSessionBusy(true);
     setStatusMessage(null);
 
@@ -222,7 +247,7 @@ export const ChildDashboard: React.FC = () => {
     if (screenSessionBusyRef.current) return;
 
     if (action === 'stop') {
-      const isSelfUsage = activeSession?.mode === 'self';
+      const isSelfUsage = activeSession?.mode === 'self' || activeSession?.mode === 'parent_unlimited';
       const message = isSelfUsage
         ? 'לסיים את השימוש? ינוכו רק הדקות שנוצלו בפועל.'
         : 'לסיים את זמן המסך? הזמן שנותר בסשן הזה לא יוחזר לארנק.';
@@ -230,6 +255,7 @@ export const ChildDashboard: React.FC = () => {
     }
 
     screenSessionBusyRef.current = true;
+    sessionActionVersion.current++;
     setScreenSessionBusy(true);
     try {
       const res = await apiRequest(`/api/child/screen-session/${action}`, {
@@ -240,7 +266,7 @@ export const ChildDashboard: React.FC = () => {
       setScreenSessionLoadedAt(performance.now());
       audio.playTap();
 
-      if (action === 'stop' && res.mode === 'self') {
+      if (action === 'stop' && (res.mode === 'self' || res.mode === 'parent_unlimited')) {
         setStatusMessage(
           res.spentMinutes > 0
             ? `סיימת! נרשמו ${res.spentMinutes} דקות ניצול.`
@@ -258,6 +284,8 @@ export const ChildDashboard: React.FC = () => {
   };
 
   const activeSession = screenSession?.activeSession;
+  useEffect(() => { lastActiveSessionRef.current = activeSession?.id ?? null; }, [activeSession?.id]);
+  const unlimited = activeSession?.mode === 'parent_unlimited';
   const baseRemaining = Number(activeSession?.remaining_now ?? activeSession?.remaining_seconds ?? 0);
   const elapsedSinceLoad =
     activeSession?.status === 'running'
@@ -270,7 +298,7 @@ export const ChildDashboard: React.FC = () => {
   );
   const displayElapsedSeconds = Math.max(
     0,
-    Math.min(Number(activeSession?.allocated_seconds || 0), baseElapsed + elapsedSinceLoad)
+    unlimited ? baseElapsed + elapsedSinceLoad : Math.min(Number(activeSession?.allocated_seconds || 0), baseElapsed + elapsedSinceLoad)
   );
   const displayMinutes = Math.floor(displayRemainingSeconds / 60);
   const displaySeconds = displayRemainingSeconds % 60;
@@ -279,7 +307,7 @@ export const ChildDashboard: React.FC = () => {
   const readyScreenRequest = screenSession?.readyRequests?.[0] || null;
 
   useEffect(() => {
-    if (activeSession?.status !== 'running' || displayRemainingSeconds > 0) return;
+    if (unlimited || activeSession?.status !== 'running' || displayRemainingSeconds > 0) return;
     if (!activeSession?.id || alertedSessionRef.current === activeSession.id) return;
 
     alertedSessionRef.current = activeSession.id;
@@ -298,7 +326,7 @@ export const ChildDashboard: React.FC = () => {
       loadDashboard();
     }, 500);
     return () => window.clearTimeout(timeout);
-  }, [activeSession?.id, activeSession?.status, displayRemainingSeconds]);
+  }, [activeSession?.id, activeSession?.status, displayRemainingSeconds, unlimited]);
 
   if (loading && !data) {
     return (
@@ -487,7 +515,7 @@ export const ChildDashboard: React.FC = () => {
               <div className="flex items-center justify-center gap-2 text-cyan-300 text-xs font-bold">
                 <Clock className="h-4 w-4" />
                 <span>
-                  {activeSession.mode === 'self'
+                  {(activeSession.mode === 'self' || unlimited)
                     ? activeSession.status === 'paused'
                       ? 'ניצול הזמן מושהה'
                       : 'ניצול זמן פעיל'
@@ -497,16 +525,17 @@ export const ChildDashboard: React.FC = () => {
                 </span>
               </div>
               <div className="text-5xl font-black font-mono text-white tracking-tight" dir="ltr">
-                {activeSession.mode === 'self'
+                {(activeSession.mode === 'self' || unlimited)
                   ? `${String(elapsedMinutes).padStart(2, '0')}:${String(elapsedSeconds).padStart(2, '0')}`
                   : `${String(displayMinutes).padStart(2, '0')}:${String(displaySeconds).padStart(2, '0')}`}
               </div>
               <div className="text-[11px] text-purple-300">
                 {sources.find((s) => s.id === activeSession.source)?.label || activeSession.source}
-                {activeSession.mode === 'self'
+                {unlimited ? ' · באישור הורה, ללא הגבלת יתרה' : activeSession.mode === 'self'
                   ? ` · מתוך יתרה של ${Math.round((activeSession.allocated_seconds || 0) / 60)} דקות`
                   : ` · מתוך ${Math.round((activeSession.allocated_seconds || 0) / 60)} דקות`}
               </div>
+              {unlimited && <p className="text-xs text-amber-200">יתרה לאחר ניצול: {(wallet?.availableMinutes ?? 0) - Math.ceil(displayElapsedSeconds / 60)} דקות</p>}
               <div className="grid grid-cols-2 gap-2">
                 {activeSession.status === 'running' ? (
                   <button

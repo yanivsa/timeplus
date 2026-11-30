@@ -8,12 +8,13 @@ type ActiveScreenSession = {
   child_name: string;
   child_color?: string | null;
   source: string;
-  mode?: 'approved' | 'self';
+  mode?: 'approved' | 'self' | 'parent_unlimited';
   status: 'running' | 'paused';
   allocated_seconds: number;
   remaining_seconds: number;
   remaining_now?: number;
   elapsed_now?: number;
+  walletBalance?: number;
 };
 
 const POLL_INTERVAL_MS = 10000;
@@ -48,12 +49,19 @@ export const ParentActiveTimers: React.FC = () => {
   const [syncedAt, setSyncedAt] = useState(() => performance.now());
   const [tick, setTick] = useState(() => performance.now());
   const refreshInFlight = useRef(false);
+  const refreshQueued = useRef(false);
+  const refreshEpoch = useRef(0);
+  const activeIdsRef = useRef('');
+  const [actionError, setActionError] = useState('');
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const busyRef = useRef(false);
   const expiryRefreshAttemptedFor = useRef<Set<string>>(new Set());
 
-  const loadSessions = useCallback(async () => {
-    if (refreshInFlight.current) return;
+  const loadSessions = useCallback(async function load() {
+    if (refreshInFlight.current) { refreshQueued.current = true; return; }
     refreshInFlight.current = true;
     const requestStartedAt = performance.now();
+    const epoch = refreshEpoch.current;
 
     try {
       const res = await apiRequest('/api/parent/dashboard');
@@ -61,7 +69,18 @@ export const ParentActiveTimers: React.FC = () => {
       const roundTripMs = Math.max(0, receivedAt - requestStartedAt);
       const latencyCompensationMs = Math.min(MAX_LATENCY_COMPENSATION_MS, roundTripMs / 2);
 
-      setSessions(res.activeScreenSessions || []);
+      if (epoch !== refreshEpoch.current) return;
+      const nextSessions: ActiveScreenSession[] = (res.activeScreenSessions || []).map((session: ActiveScreenSession) => {
+        const child = (res.children || []).find((c: any) => c.id === session.child_id);
+        const balance = child?.wallet?.availableMinutes;
+        return { ...session, walletBalance: typeof balance === 'number' ? balance : undefined };
+      });
+      setSessions(nextSessions);
+      const activeIds = nextSessions.map(s => s.id).sort().join(',');
+      if (activeIds !== activeIdsRef.current) {
+        activeIdsRef.current = activeIds;
+        window.dispatchEvent(new Event('timeplus:parent-timers-refreshed'));
+      }
       // remaining_now is calculated on the server. Move the local baseline back by
       // roughly half the request RTT so slow connections do not visibly add time.
       setSyncedAt(receivedAt - latencyCompensationMs);
@@ -71,6 +90,7 @@ export const ParentActiveTimers: React.FC = () => {
       console.error('Failed to load active child screen timers', err);
     } finally {
       refreshInFlight.current = false;
+      if (refreshQueued.current) { refreshQueued.current = false; void load(); }
     }
   }, []);
 
@@ -88,12 +108,14 @@ export const ParentActiveTimers: React.FC = () => {
     document.addEventListener('visibilitychange', syncWhenVisible);
     window.addEventListener('focus', loadSessions);
     window.addEventListener('pageshow', loadSessions);
+    window.addEventListener('timeplus:screen-session-changed', loadSessions);
 
     return () => {
       window.clearInterval(refreshInterval);
       document.removeEventListener('visibilitychange', syncWhenVisible);
       window.removeEventListener('focus', loadSessions);
       window.removeEventListener('pageshow', loadSessions);
+      window.removeEventListener('timeplus:screen-session-changed', loadSessions);
     };
   }, [loadSessions]);
 
@@ -110,7 +132,7 @@ export const ParentActiveTimers: React.FC = () => {
     const secondsSinceSync = Math.max(0, Math.floor((tick - syncedAt) / 1000));
     const newlyExpiredIds = sessions
       .filter((session) => {
-        if (session.status !== 'running') return false;
+        if (session.mode === 'parent_unlimited' || session.status !== 'running') return false;
         const baseRemaining = Number(session.remaining_now ?? session.remaining_seconds ?? 0);
         return baseRemaining - secondsSinceSync <= 0;
       })
@@ -124,6 +146,28 @@ export const ParentActiveTimers: React.FC = () => {
       loadSessions();
     }
   }, [tick, syncedAt, sessions, loadSessions]);
+
+  const control = async (session: ActiveScreenSession, action: 'pause' | 'resume' | 'stop') => {
+    if (busyRef.current) return;
+    if (action === 'stop' && !window.confirm('לסיים את ניצול הזמן ולנכות את הדקות שנוצלו?')) return;
+    busyRef.current = true;
+    setBusyId(session.id);
+    setActionError('');
+    try {
+      await apiRequest(`/api/parent/screen-session/${action}`, {
+        method: 'POST', body: JSON.stringify({ childId: session.child_id, sessionId: session.id }),
+      });
+      refreshEpoch.current++;
+      if (action === 'stop') setSessions((old) => old.filter((s) => s.id !== session.id));
+      await loadSessions();
+      window.dispatchEvent(new Event('timeplus:screen-session-changed'));
+    } catch (error: any) {
+      setActionError(error.message || 'פעולת השעון נכשלה');
+    } finally {
+      busyRef.current = false;
+      setBusyId(null);
+    }
+  };
 
   if (sessions.length === 0) return null;
 
@@ -145,8 +189,10 @@ export const ParentActiveTimers: React.FC = () => {
           </span>
         </div>
 
+        {actionError && <p role="alert" className="p-2 text-xs text-red-300">{actionError}</p>}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2 p-3">
           {sessions.map((session) => {
+            const unlimited = session.mode === 'parent_unlimited';
             const isRunning = session.status === 'running';
             const localElapsed = isRunning ? secondsSinceSync : 0;
             const baseRemaining = Number(session.remaining_now ?? session.remaining_seconds ?? 0);
@@ -156,7 +202,7 @@ export const ParentActiveTimers: React.FC = () => {
             );
             const elapsed = Math.max(
               0,
-              Math.min(Number(session.allocated_seconds || 0), baseElapsed + localElapsed)
+              unlimited ? baseElapsed + localElapsed : Math.min(Number(session.allocated_seconds || 0), baseElapsed + localElapsed)
             );
             const sourceLabel = sourceLabels[session.source] || session.source || 'מסך';
 
@@ -197,7 +243,7 @@ export const ParentActiveTimers: React.FC = () => {
                       )}
                       <span className="text-purple-400">•</span>
                       <span className="text-purple-300/80">
-                        {session.mode === 'self' ? 'ניצול עצמי' : 'זמן שאושר'}
+                        {unlimited ? 'ניצול באישור הורה' : session.mode === 'self' ? 'ניצול עצמי' : 'זמן שאושר'}
                       </span>
                     </div>
                   </div>
@@ -205,15 +251,21 @@ export const ParentActiveTimers: React.FC = () => {
 
                 <div
                   className="text-left shrink-0 min-w-[92px]"
-                  aria-label={`נותרו ${formatDuration(remaining)}, נוצלו ${formatDuration(elapsed)}`}
+                  aria-label={unlimited ? `נוצלו ${formatDuration(elapsed)}` : `נותרו ${formatDuration(remaining)}, נוצלו ${formatDuration(elapsed)}`}
                 >
                   <div className="font-mono text-2xl font-black tracking-tight text-cyan-200 tabular-nums" aria-hidden="true">
-                    {formatDuration(remaining)}
+                    {formatDuration(unlimited ? elapsed : remaining)}
                   </div>
                   <div className="flex justify-between gap-2 text-[9px] text-purple-400 font-semibold" aria-hidden="true">
-                    <span>נותר</span>
-                    <span>נוצל {formatDuration(elapsed)}</span>
+                    {unlimited ? <span>זמן שנוצל</span> : <><span>נותר</span><span>נוצל {formatDuration(elapsed)}</span></>}
                   </div>
+                  {unlimited && typeof session.walletBalance === 'number' && (
+                    <div className="mt-1 text-[10px] text-amber-200">יתרה צפויה: {session.walletBalance - Math.ceil(elapsed / 60)} דק׳</div>
+                  )}
+                  {unlimited && <div className="flex gap-1 mt-2">
+                    <button disabled={busyId !== null} onClick={() => control(session, isRunning ? 'pause' : 'resume')} className="px-2 py-1 rounded bg-amber-900 text-amber-100 text-xs">{isRunning ? 'השהה' : 'המשך'}</button>
+                    <button disabled={busyId !== null} onClick={() => control(session, 'stop')} className="px-2 py-1 rounded bg-red-900 text-red-100 text-xs">סיים</button>
+                  </div>}
                 </div>
               </div>
             );

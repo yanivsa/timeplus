@@ -144,6 +144,64 @@ test('end to end: audio upload, rejection checks, protected parent playback and 
     assert.equal(reviewed.submission.verification_status, 'verified');
     const again = await request(mediaPath, { token: parentToken });
     assert.equal(again.status, 200, 'Playback still works after approval');
+
+    // Isolated local end-to-end regression: an unlimited parent stopwatch
+    // starts in debt, measures elapsed time, and only charges actual use at stop.
+    const post = (path, token, data) => request(path, { token, method: 'POST', data });
+    const timerPath = '/api/parent/screen-session/start';
+    const timer = { childId: 'audio_qa_child', source: 'tv', clientRequestId: 'qa-parent-timer-001' };
+    const wallet = await responseJson(await post('/api/parent/usage/log', parentToken, {
+      childId: timer.childId, source: 'tv', minutes: 13, clientRequestId: 'qa-debt-setup-001',
+    }), 200);
+    assert.equal(wallet.newBalance, -10);
+    await responseJson(await post(timerPath, undefined, timer), 401);
+    await responseJson(await post(timerPath, childToken, timer), 403);
+    await responseJson(await post('/api/child/screen-session/self-start', childToken, { source: 'tv' }), 400);
+    await responseJson(await post(timerPath, parentToken, { ...timer, childId: 'non-family-child' }), 400);
+    await responseJson(await post(timerPath, parentToken, { ...timer, source: 'invalid' }), 400);
+    const started = await responseJson(await post(timerPath, parentToken, timer), 200);
+    assert.ok(started.id);
+    const control = { childId: timer.childId, sessionId: started.id };
+    const replay = await responseJson(await post(timerPath, parentToken, timer), 200);
+    assert.equal(replay.id, started.id);
+    await responseJson(await post(timerPath, parentToken, { ...timer, source: 'vr' }), 400);
+    await responseJson(await post(timerPath, parentToken, { ...timer, clientRequestId: 'qa-parent-timer-002' }), 400);
+    const active = await responseJson(await request('/api/child/screen-session', { token: childToken }), 200);
+    assert.equal(active.activeSession.id, started.id);
+    assert.equal(active.activeSession.mode, 'parent_unlimited');
+    assert.equal(active.activeSession.remaining_now, 0, 'No native countdown alarm');
+    const dashboard = await responseJson(await request('/api/child/dashboard', { token: childToken }), 200);
+    assert.equal(dashboard.wallet.availableMinutes, -10, 'No prepayment');
+    // Advance the session clock in local D1 without waiting minutes in CI.
+    const past = new Date(Date.now() - 125000).toISOString();
+    wrangler(['d1', 'execute', 'timeplus-db', '--local', '--persist-to', persist, '--command',
+      `UPDATE screen_sessions SET last_resumed_at='${past}' WHERE id='${started.id}'`]);
+    const activeLater = await responseJson(await request('/api/child/screen-session', { token: childToken }), 200);
+    assert.ok(activeLater.activeSession.elapsed_now >= 125, 'Continues despite negative wallet');
+    await responseJson(await post('/api/parent/screen-session/pause', childToken, control), 403);
+    await responseJson(await post('/api/parent/screen-session/pause', parentToken, { ...control, sessionId: 'wrong-session' }), 400);
+    await responseJson(await post('/api/parent/screen-session/pause', parentToken, control), 200);
+    const paused = await responseJson(await request('/api/child/screen-session', { token: childToken }), 200);
+    assert.equal(paused.activeSession.status, 'paused');
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    const stillPaused = await responseJson(await request('/api/child/screen-session', { token: childToken }), 200);
+    assert.equal(stillPaused.activeSession.elapsed_now, paused.activeSession.elapsed_now);
+    await responseJson(await post('/api/parent/screen-session/resume', parentToken, control), 200);
+    const stoppedResponses = await Promise.all([
+      post('/api/parent/screen-session/stop', parentToken, control),
+      post('/api/child/screen-session/stop', childToken, {}),
+    ]);
+    assert.deepEqual(stoppedResponses.map(r => r.status).sort(), [200, 400]);
+    const stoppedResult = await stoppedResponses.find(r => r.status === 200).json();
+    assert.ok(stoppedResult.spentMinutes >= 3);
+    const stopped = await responseJson(await request('/api/child/dashboard', { token: childToken }), 200);
+    assert.equal(stopped.wallet.availableMinutes, -10 - stoppedResult.spentMinutes, 'Only actual usage charged once');
+    const after = await responseJson(await request('/api/child/screen-session', { token: childToken }), 200);
+    assert.equal(after.activeSession, null);
+    await responseJson(await post('/api/parent/screen-session/stop', parentToken, control), 400);
+    const final = await responseJson(await request('/api/child/dashboard', { token: childToken }), 200);
+    assert.equal(final.wallet.availableMinutes, stopped.wallet.availableMinutes, 'No duplicate deduction');
+
   } finally {
     // Wrangler may spawn workerd; terminate the entire dedicated process group.
     try { process.kill(-server.pid, 'SIGTERM'); } catch { server.kill('SIGTERM'); }
