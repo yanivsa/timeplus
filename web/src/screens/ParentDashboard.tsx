@@ -276,12 +276,16 @@ export const ParentDashboard: React.FC = () => {
     document.addEventListener('visibilitychange', syncWhenForegrounded);
     window.addEventListener('focus', syncWhenForegrounded);
     window.addEventListener('pageshow', syncWhenForegrounded);
+    window.addEventListener('timeplus:screen-session-changed', syncWhenForegrounded);
+    window.addEventListener('timeplus:parent-timers-refreshed', syncWhenForegrounded);
 
     return () => {
       clearInterval(interval);
       document.removeEventListener('visibilitychange', syncWhenForegrounded);
       window.removeEventListener('focus', syncWhenForegrounded);
       window.removeEventListener('pageshow', syncWhenForegrounded);
+      window.removeEventListener('timeplus:screen-session-changed', syncWhenForegrounded);
+      window.removeEventListener('timeplus:parent-timers-refreshed', syncWhenForegrounded);
     };
   }, []);
 
@@ -460,7 +464,7 @@ export const ParentDashboard: React.FC = () => {
         method: 'POST',
         body: JSON.stringify({
           childId: usageModalChild.id,
-          minutes: usageMinutes,
+          ...(usageIsTimer ? {} : { minutes: usageMinutes }),
           source: usageSource,
           reason: usageReason.trim() || null,
           clientRequestId,
@@ -475,6 +479,7 @@ export const ParentDashboard: React.FC = () => {
         type: res.warning ? 'warning' : 'success',
       });
       await loadDashboard();
+      if (usageIsTimer) window.dispatchEvent(new Event('timeplus:screen-session-changed'));
     } catch (err: any) {
       audio.playReject();
       setStatusMessage({ text: err.message || 'רישום ניצול נכשל', type: 'error' });
@@ -927,7 +932,7 @@ export const ParentDashboard: React.FC = () => {
                         <div className="text-[11px] text-cyan-200/80">
                           {session.status === 'paused'
                             ? 'מושהה'
-                            : session.mode === 'self'
+                            : (session.mode === 'self' || session.mode === 'parent_unlimited')
                             ? `משתמש עכשיו · ${elapsedMinutes} דקות`
                             : `זמן מסך פעיל · נותרו ${remainingMinutes} דקות`}
                         </div>
@@ -1099,7 +1104,7 @@ export const ParentDashboard: React.FC = () => {
                   className="w-full py-2 px-3 rounded-xl bg-cyan-950/40 border border-cyan-500/40 text-cyan-200 font-bold text-xs flex items-center justify-center gap-2 disabled:opacity-50"
                 >
                   <Clock className="h-4 w-4" />
-                  התחל ניצול זמן (גם במינוס)
+                  התחל ניצול זמן
                 </button>
 
                 {/* Direct link button to full details */}
@@ -1784,7 +1789,7 @@ export const ParentDashboard: React.FC = () => {
           <div className="w-full max-w-sm max-h-[90vh] overflow-y-auto rounded-3xl bg-night-900 border border-purple-500/40 p-6 shadow-2xl">
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-bold text-base text-gold-300 font-cinzel">
-                {usageIsTimer ? 'הפעלת טיימר באישור הורה' : 'רישום ניצול מסך'} · {usageModalChild.name}
+                {usageIsTimer ? 'התחל ניצול זמן' : 'רישום ניצול מסך'} · {usageModalChild.name}
               </h3>
               <button
                 onClick={() => {
@@ -1798,21 +1803,20 @@ export const ParentDashboard: React.FC = () => {
             </div>
 
             <form onSubmit={handleLogUsage} className="space-y-4">
-              <div>
+              {!usageIsTimer && <div>
                 <label className="block text-xs font-semibold text-purple-200 mb-1.5">
-                  {usageIsTimer ? 'דקות להפעלת הטיימר' : 'דקות שנוצלו'}
+                  דקות שנוצלו
                 </label>
                 <input
                   type="number"
                   min="1"
-                  max={usageIsTimer ? 1440 : undefined}
                   disabled={loggingUsage}
                   value={usageMinutes}
                   onChange={(e) => setUsageMinutes(Number(e.target.value))}
                   required
                   className="w-full rounded-xl bg-night-950 border border-purple-500/30 p-3 text-lg font-mono text-center text-white focus:outline-none focus:border-gold-400"
                 />
-              </div>
+              </div>}
 
               <div>
                 <label className="block text-xs font-semibold text-purple-200 mb-1.5">מכשיר / מקור</label>
@@ -1835,8 +1839,7 @@ export const ParentDashboard: React.FC = () => {
 
               {usageIsTimer ? (
                 <p className="text-xs text-amber-200" role="note">
-                  יתרה צפויה: {(children.find((c) => c.id === usageModalChild.id) ?? usageModalChild).wallet.availableMinutes - usageMinutes} דקות.
-                  מלוא הזמן המאושר ינוכה מיד, גם אם היתרה שלילית.
+                  השעון יתחיל מ־00:00 וימשיך גם אם היתרה במינוס. רק הדקות שנוצלו בפועל ינוכו בעת הסיום.
                 </p>
               ) : (
               <div>
@@ -1856,7 +1859,7 @@ export const ParentDashboard: React.FC = () => {
                 disabled={loggingUsage}
                 className="w-full py-3 rounded-2xl font-bold text-night-950 bg-gradient-to-r from-gold-400 to-amber-400 hover:from-gold-300 transition text-sm shadow-md disabled:opacity-60 disabled:cursor-not-allowed"
               >
-                {loggingUsage ? 'מעדכן…' : usageIsTimer ? 'אישור והפעלת טיימר' : 'אישור ורישום ניצול'}
+                {loggingUsage ? 'מעדכן…' : usageIsTimer ? 'התחל שעון' : 'אישור ורישום ניצול'}
               </button>
             </form>
           </div>

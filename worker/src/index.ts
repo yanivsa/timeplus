@@ -651,14 +651,24 @@ export default {
       if (pathname === '/api/parent/screen-session/start' && method === 'POST') {
         const body = await request.json().catch(() => null) as any;
         if (typeof body?.childId !== 'string' || typeof body?.source !== 'string' ||
-            typeof body?.minutes !== 'number' || typeof body?.clientRequestId !== 'string') {
+            typeof body?.clientRequestId !== 'string') {
           return errorJson('פרטי הטיימר אינם תקינים', 400);
         }
         const result = await startParentScreenSession(
-          env.DB, user.familyId, body.childId, body.source, body.minutes, body.clientRequestId
+          env.DB, user.familyId, body.childId, body.source, body.clientRequestId
         );
         if (!result.success) return errorJson(result.error || 'הפעלת הטיימר נכשלה', 400);
-        return json({ ...result, message: 'זמן המסך אושר והטיימר הופעל' });
+        return json({ ...result, message: 'ניצול הזמן החל' });
+      }
+
+      if (method === 'POST' && /^\/api\/parent\/screen-session\/(pause|resume|stop)$/.test(pathname)) {
+        const body = await request.json().catch(() => null) as any;
+        if (typeof body?.childId !== 'string' || typeof body?.sessionId !== 'string') return errorJson('פרטי הטיימר אינם תקינים', 400);
+        const action = pathname.split('/').pop();
+        const handler = action === 'pause' ? pauseScreenSession : action === 'resume' ? resumeScreenSession : stopScreenSession;
+        const result = await handler(env.DB, user.familyId, body.childId, body.sessionId);
+        if (!result.success) return errorJson(result.error || 'פעולת הטיימר נכשלה', 400);
+        return json(result);
       }
 
       if (pathname === '/api/parent/dashboard' && method === 'GET') {

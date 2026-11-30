@@ -1,6 +1,6 @@
 import { generateId } from './crypto';
 
-type SessionMode = 'approved' | 'self';
+type SessionMode = 'approved' | 'self' | 'parent_unlimited';
 
 type SessionRow = {
   id: string;
@@ -39,12 +39,18 @@ const ALLOWED_SELF_SOURCES = new Set([
 ]);
 
 function remainingNow(row: SessionRow): number {
+  if (row.mode === 'parent_unlimited') {
+    const elapsed = row.status === 'running' && row.last_resumed_at
+      ? Math.max(0, Math.floor((Date.now() - new Date(row.last_resumed_at).getTime()) / 1000)) : 0;
+    return Math.min(0, row.remaining_seconds) - elapsed;
+  }
   if (row.status !== 'running' || !row.last_resumed_at) return Math.max(0, row.remaining_seconds);
   const elapsed = Math.max(0, Math.floor((Date.now() - new Date(row.last_resumed_at).getTime()) / 1000));
   return Math.max(0, row.remaining_seconds - elapsed);
 }
 
 function elapsedNow(row: SessionRow, remaining: number): number {
+  if (row.mode === 'parent_unlimited') return Math.max(0, -remaining);
   return Math.max(0, Math.min(row.allocated_seconds, row.allocated_seconds - remaining));
 }
 
@@ -209,6 +215,8 @@ async function normalizeExpired(
   const remaining = remainingNow(row);
   const elapsed = elapsedNow(row, remaining);
 
+  if (row.mode === 'parent_unlimited') return { ...row, remaining_now: 0, elapsed_now: elapsed };
+
   if (row.status === 'running' && remaining <= 0) {
     const finished = await claimAndFinishExpiredSession(db, row);
     const now = new Date().toISOString();
@@ -239,14 +247,14 @@ export async function finalizeExpiredScreenSessions(
 ): Promise<ExpiredScreenSession[]> {
   const { results } = await db.prepare(
     `SELECT s.*,
-       CASE WHEN r.reviewed_by=? THEN 'self' ELSE 'approved' END AS mode
+       CASE WHEN r.reviewed_by='parent_unlimited' THEN 'parent_unlimited' WHEN r.reviewed_by=? THEN 'self' ELSE 'approved' END AS mode
      FROM screen_sessions s
      LEFT JOIN screen_time_requests r ON r.id=s.screen_time_request_id
      WHERE s.status='running'`
   ).bind(SELF_REVIEW_MARKER).all<SessionRow>();
 
   for (const row of results || []) {
-    if (remainingNow(row) > 0) continue;
+    if (row.mode === 'parent_unlimited' || remainingNow(row) > 0) continue;
     await claimAndFinishExpiredSession(db, row);
   }
 
@@ -255,7 +263,7 @@ export async function finalizeExpiredScreenSessions(
   // timer finished a few seconds before the cron and suppress the native push.
   const { results: pendingNotifications } = await db.prepare(
     `SELECT DISTINCT s.id, s.family_id, s.child_id, s.source,
-       CASE WHEN r.reviewed_by=? THEN 'self' ELSE 'approved' END AS mode
+       CASE WHEN r.reviewed_by='parent_unlimited' THEN 'parent_unlimited' WHEN r.reviewed_by=? THEN 'self' ELSE 'approved' END AS mode
      FROM screen_sessions s
      LEFT JOIN screen_time_requests r ON r.id=s.screen_time_request_id
      WHERE s.status='finished'
@@ -287,7 +295,7 @@ export async function finalizeExpiredScreenSessions(
 export async function getScreenSessionState(db: D1Database, familyId: string, childId: string) {
   const active = await db.prepare(
     `SELECT s.*,
-       CASE WHEN r.reviewed_by=? THEN 'self' ELSE 'approved' END AS mode
+       CASE WHEN r.reviewed_by='parent_unlimited' THEN 'parent_unlimited' WHEN r.reviewed_by=? THEN 'self' ELSE 'approved' END AS mode
      FROM screen_sessions s
      LEFT JOIN screen_time_requests r ON r.id=s.screen_time_request_id
      WHERE s.family_id=? AND s.child_id=? AND s.status IN ('running','paused')
@@ -318,7 +326,7 @@ export async function getFamilyActiveScreenSessions(
 ) {
   const { results } = await db.prepare(
     `SELECT s.*, c.name AS child_name, c.color AS child_color,
-       CASE WHEN r.reviewed_by=? THEN 'self' ELSE 'approved' END AS mode
+       CASE WHEN r.reviewed_by='parent_unlimited' THEN 'parent_unlimited' WHEN r.reviewed_by=? THEN 'self' ELSE 'approved' END AS mode
      FROM screen_sessions s
      JOIN children c ON c.id=s.child_id
      LEFT JOIN screen_time_requests r ON r.id=s.screen_time_request_id
@@ -382,15 +390,14 @@ export async function startScreenSession(
   return { success: true, id };
 }
 
-// A parent explicitly purchases a fixed-duration timer, even in debt.
-// Use the existing prepaid approved-session mode: expiry/stop must not charge again.
+// Unlimited stopwatch, explicitly started by an authenticated parent.
+// Negative remaining_seconds stores elapsed running seconds; no countdown or prepayment.
 export async function startParentScreenSession(
   db: D1Database, familyId: string, childId: string, source: string,
-  minutes: number, clientRequestId: string
+  clientRequestId: string
 ): Promise<{ success: boolean; id?: string; error?: string }> {
-  if (!Number.isSafeInteger(minutes) || minutes < 1 || minutes > 1440 ||
-      !ALLOWED_SELF_SOURCES.has(source) || !/^[A-Za-z0-9._:-]{8,160}$/.test(clientRequestId)) {
-    return { success: false, error: 'פרטי הטיימר אינם תקינים (1–1440 דקות)' };
+  if (!ALLOWED_SELF_SOURCES.has(source) || !/^[A-Za-z0-9._:-]{8,160}$/.test(clientRequestId)) {
+    return { success: false, error: 'פרטי הטיימר אינם תקינים' };
   }
   const child = await db.prepare(
     'SELECT id FROM children WHERE id=? AND family_id=?'
@@ -399,53 +406,35 @@ export async function startParentScreenSession(
 
   const requestId = `parent-timer:${familyId}:${clientRequestId}`;
   const sessionId = generateId();
-  const usageId = generateId();
   const now = new Date().toISOString();
-  const seconds = minutes * 60;
   const findExisting = () => db.prepare(
-    'SELECT id, child_id, source, allocated_seconds FROM screen_sessions WHERE screen_time_request_id=? AND family_id=?'
-  ).bind(requestId, familyId).first<{ id: string; child_id: string; source: string; allocated_seconds: number }>();
-  const existingResult = (row: { id: string; child_id: string; source: string; allocated_seconds: number }) =>
-    row.child_id === childId && row.source === source && row.allocated_seconds === seconds
+    `SELECT s.id, s.child_id, s.source, r.reviewed_by FROM screen_sessions s
+     JOIN screen_time_requests r ON r.id=s.screen_time_request_id
+     WHERE s.screen_time_request_id=? AND s.family_id=?`
+  ).bind(requestId, familyId).first<{ id: string; child_id: string; source: string; reviewed_by: string }>();
+  const existingResult = (row: { id: string; child_id: string; source: string; reviewed_by: string }) =>
+    row.child_id === childId && row.source === source && row.reviewed_by === 'parent_unlimited'
       ? { success: true, id: row.id }
       : { success: false, error: 'מזהה הבקשה כבר שימש לטיימר אחר' };
   const existing = await findExisting();
   if (existing) return existingResult(existing);
-
   try {
-    // The unique active-session index and request id protect against racing
-    // starts. D1 rolls back ALL ledger and wallet writes if either conflicts.
     await db.batch([
       db.prepare(
         `INSERT INTO screen_time_requests
          (id,family_id,child_id,requested_minutes,approved_minutes,source,status,requested_at,reviewed_at,reviewed_by)
-         VALUES (?,?,?,?,?,?,'approved',?,?,'parent')`
-      ).bind(requestId, familyId, childId, minutes, minutes, source, now, now),
+         VALUES (?,?,?,0,NULL,?,'cancelled',?,?,'parent_unlimited')`
+      ).bind(requestId, familyId, childId, source, now, now),
       db.prepare(
         `INSERT INTO screen_sessions
          (id,family_id,child_id,screen_time_request_id,source,allocated_seconds,remaining_seconds,status,started_at,last_resumed_at,created_at,updated_at)
-         VALUES (?,?,?,?,?,?,?,'running',?,?,?,?)`
-      ).bind(sessionId, familyId, childId, requestId, source, seconds, seconds, now, now, now, now),
-      db.prepare(
-        `UPDATE children SET available_minutes=available_minutes-?, updated_at=?
-         WHERE id=? AND family_id=?`
-      ).bind(minutes, now, childId, familyId),
-      db.prepare(
-        `INSERT INTO screen_usage_logs
-         (id,family_id,child_id,screen_time_request_id,source,minutes,reason,created_by,created_at)
-         VALUES (?,?,?,?,?,?,'הפעלת טיימר באישור הורה','parent',?)`
-      ).bind(usageId, familyId, childId, requestId, source, minutes, now),
-      db.prepare(
-        `INSERT INTO minute_transactions
-         (id,family_id,child_id,type,amount,balance_after,reason,screen_usage_log_id,screen_time_request_id,created_by,created_at)
-         SELECT ?,?,id,'spend',?,available_minutes,?,?,?,'parent',? FROM children
-         WHERE id=? AND family_id=?`
-      ).bind(generateId(), familyId, -minutes, 'זמן מסך באישור הורה', usageId, requestId, now, childId, familyId),
+         VALUES (?,?,?,?,?,0,0,'running',?,?,?,?)`
+      ).bind(sessionId, familyId, childId, requestId, source, now, now, now, now),
       db.prepare(
         `INSERT INTO audit_log
          (id,family_id,actor_type,actor_id,action,entity_type,entity_id,metadata_json,created_at)
          VALUES (?,?,'parent','parent','parent_screen_usage_started','screen_session',?,?,?)`
-      ).bind(generateId(), familyId, sessionId, JSON.stringify({ minutes, source, clientRequestId }), now),
+      ).bind(generateId(), familyId, sessionId, JSON.stringify({ source, clientRequestId }), now),
     ]);
   } catch (error) {
     const retry = await findExisting();
@@ -454,6 +443,54 @@ export async function startParentScreenSession(
     throw error;
   }
   return { success: true, id: sessionId };
+}
+
+// Atomic settlement: the audit row is a unique claim of the exact session
+// snapshot. Every subsequent statement is gated on that claim in the same batch.
+async function stopParentUnlimitedSession(db: D1Database, row: SessionRow, remaining: number) {
+  const now = new Date().toISOString();
+  const spentMinutes = Math.ceil(elapsedNow(row, remaining) / 60);
+  const operationId = generateId();
+  const usageId = generateId();
+  const transactionId = generateId();
+  const guard = 'EXISTS (SELECT 1 FROM audit_log WHERE id=?)';
+  const statements = [
+    db.prepare(
+      `INSERT INTO audit_log
+       (id,family_id,actor_type,actor_id,action,entity_type,entity_id,metadata_json,created_at)
+       SELECT ?,?,'system','screen_timer','parent_unlimited_usage_stopped','screen_session',?,?,?
+       FROM screen_sessions WHERE id=? AND family_id=? AND child_id=? AND status=?
+         AND updated_at=? AND remaining_seconds=? AND last_resumed_at IS ?`
+    ).bind(operationId, row.family_id, row.id, JSON.stringify({ spentMinutes, source: row.source }), now,
+      row.id, row.family_id, row.child_id, row.status, row.updated_at, row.remaining_seconds, row.last_resumed_at),
+    db.prepare(
+      `UPDATE screen_sessions SET status='stopped', remaining_seconds=?, ended_at=?, updated_at=?
+       WHERE id=? AND ${guard}`
+    ).bind(remaining, now, now, row.id, operationId),
+  ];
+  if (spentMinutes > 0) statements.push(
+    db.prepare(
+      `INSERT INTO screen_usage_logs
+       (id,family_id,child_id,screen_time_request_id,source,minutes,reason,created_by,created_at)
+       SELECT ?,?,?,?, ?,?,'ניצול זמן באישור הורה','parent',? WHERE ${guard}`
+    ).bind(usageId, row.family_id, row.child_id, row.screen_time_request_id, row.source, spentMinutes, now, operationId),
+    db.prepare(
+      `UPDATE children SET available_minutes=available_minutes-?, updated_at=?
+       WHERE id=? AND family_id=? AND ${guard}`
+    ).bind(spentMinutes, now, row.child_id, row.family_id, operationId),
+    db.prepare(
+      `INSERT INTO minute_transactions
+       (id,family_id,child_id,type,amount,balance_after,reason,screen_usage_log_id,screen_time_request_id,created_by,created_at)
+       SELECT ?,?,id,'spend',?,available_minutes,?,?,?,'parent',? FROM children
+       WHERE id=? AND family_id=? AND ${guard}`
+    ).bind(transactionId, row.family_id, -spentMinutes, 'ניצול זמן באישור הורה', usageId,
+      row.screen_time_request_id, now, row.child_id, row.family_id, operationId),
+  );
+  const result = await db.batch(statements);
+  if (!Number(result[0]?.meta?.changes || 0)) return { success: false, error: 'הטיימר כבר הסתיים או השתנה' };
+  const child = await db.prepare('SELECT available_minutes FROM children WHERE id=? AND family_id=?')
+    .bind(row.child_id, row.family_id).first<{ available_minutes: number }>();
+  return { success: true, remainingSeconds: 0, mode: 'parent_unlimited', spentMinutes, newBalance: child?.available_minutes };
 }
 
 export async function startSelfScreenSession(
@@ -521,21 +558,22 @@ export async function startSelfScreenSession(
   return { success: true, id: sessionId, maxMinutes: availableMinutes };
 }
 
-export async function pauseScreenSession(db: D1Database, familyId: string, childId: string) {
+export async function pauseScreenSession(db: D1Database, familyId: string, childId: string, expectedId: string | null = null) {
   const row = await db.prepare(
     `SELECT s.*,
-       CASE WHEN r.reviewed_by=? THEN 'self' ELSE 'approved' END AS mode
+       CASE WHEN r.reviewed_by='parent_unlimited' THEN 'parent_unlimited' WHEN r.reviewed_by=? THEN 'self' ELSE 'approved' END AS mode
      FROM screen_sessions s
      LEFT JOIN screen_time_requests r ON r.id=s.screen_time_request_id
      WHERE s.family_id=? AND s.child_id=? AND s.status='running'
+     AND (? IS NULL OR s.id=?)
      ORDER BY s.created_at DESC LIMIT 1`
-  ).bind(SELF_REVIEW_MARKER, familyId, childId).first<SessionRow>();
+  ).bind(SELF_REVIEW_MARKER, familyId, childId, expectedId, expectedId).first<SessionRow>();
   if (!row) return { success: false, error: 'אין טיימר פעיל' };
 
   const remaining = remainingNow(row);
   const now = new Date().toISOString();
 
-  if (remaining <= 0) {
+  if (row.mode !== 'parent_unlimited' && remaining <= 0) {
     await claimAndFinishExpiredSession(db, row);
     return { success: true, remainingSeconds: 0, status: 'finished', spentMinutes: 0 };
   }
@@ -543,8 +581,8 @@ export async function pauseScreenSession(db: D1Database, familyId: string, child
   const paused = await db.prepare(
     `UPDATE screen_sessions
      SET status='paused', remaining_seconds=?, paused_at=?, updated_at=?
-     WHERE id=? AND status='running'`
-  ).bind(remaining, now, now, row.id).run();
+     WHERE id=? AND status='running' AND updated_at=? AND last_resumed_at IS ?`
+  ).bind(remaining, now, now, row.id, row.updated_at, row.last_resumed_at).run();
 
   if (Number((paused as any)?.meta?.changes || 0) <= 0) {
     return { success: false, error: 'הטיימר השתנה, נסה שוב' };
@@ -553,38 +591,43 @@ export async function pauseScreenSession(db: D1Database, familyId: string, child
   return { success: true, remainingSeconds: remaining, status: 'paused', spentMinutes: 0 };
 }
 
-export async function resumeScreenSession(db: D1Database, familyId: string, childId: string) {
+export async function resumeScreenSession(db: D1Database, familyId: string, childId: string, expectedId: string | null = null) {
   const row = await db.prepare(
-    `SELECT * FROM screen_sessions
-     WHERE family_id=? AND child_id=? AND status='paused'
-     ORDER BY created_at DESC LIMIT 1`
-  ).bind(familyId, childId).first<SessionRow>();
+    `SELECT s.*, CASE WHEN r.reviewed_by='parent_unlimited' THEN 'parent_unlimited' ELSE 'approved' END AS mode
+     FROM screen_sessions s LEFT JOIN screen_time_requests r ON r.id=s.screen_time_request_id
+     WHERE s.family_id=? AND s.child_id=? AND s.status='paused'
+       AND (? IS NULL OR s.id=?)
+     ORDER BY s.created_at DESC LIMIT 1`
+  ).bind(familyId, childId, expectedId, expectedId).first<SessionRow>();
   if (!row) return { success: false, error: 'אין טיימר מושהה' };
-  if (row.remaining_seconds <= 0) return { success: false, error: 'זמן המסך הסתיים' };
+  if (row.mode !== 'parent_unlimited' && row.remaining_seconds <= 0) return { success: false, error: 'זמן המסך הסתיים' };
 
   const now = new Date().toISOString();
-  await db.prepare(
+  const resumed = await db.prepare(
     `UPDATE screen_sessions
      SET status='running', last_resumed_at=?, paused_at=NULL, updated_at=?
-     WHERE id=? AND status='paused'`
-  ).bind(now, now, row.id).run();
+     WHERE id=? AND status='paused' AND updated_at=?`
+  ).bind(now, now, row.id, row.updated_at).run();
 
-  return { success: true };
+  return Number(resumed?.meta?.changes || 0) > 0 ? { success: true } : { success: false, error: 'הטיימר השתנה, נסה שוב' };
 }
 
-export async function stopScreenSession(db: D1Database, familyId: string, childId: string) {
+export async function stopScreenSession(db: D1Database, familyId: string, childId: string, expectedId: string | null = null) {
   const row = await db.prepare(
     `SELECT s.*,
-       CASE WHEN r.reviewed_by=? THEN 'self' ELSE 'approved' END AS mode
+       CASE WHEN r.reviewed_by='parent_unlimited' THEN 'parent_unlimited' WHEN r.reviewed_by=? THEN 'self' ELSE 'approved' END AS mode
      FROM screen_sessions s
      LEFT JOIN screen_time_requests r ON r.id=s.screen_time_request_id
      WHERE s.family_id=? AND s.child_id=? AND s.status IN ('running','paused')
+     AND (? IS NULL OR s.id=?)
      ORDER BY s.created_at DESC LIMIT 1`
-  ).bind(SELF_REVIEW_MARKER, familyId, childId).first<SessionRow>();
+  ).bind(SELF_REVIEW_MARKER, familyId, childId, expectedId, expectedId).first<SessionRow>();
   if (!row) return { success: false, error: 'אין טיימר פעיל' };
 
   const remaining = remainingNow(row);
   const now = new Date().toISOString();
+
+  if (row.mode === 'parent_unlimited') return stopParentUnlimitedSession(db, row, remaining);
 
   // Claim the stop before billing so a simultaneous expiry sweep cannot
   // charge the same self-reported session twice.

@@ -16,7 +16,14 @@ test('background dashboard refresh is throttled and cannot overlap', () => {
   assert.match(child, /dashboardRefreshInFlightRef/);
   assert.match(child, /if \(dashboardRefreshInFlightRef\.current\) return;/);
   assert.match(child, /setInterval\(\(\) => \{[\s\S]*?loadDashboard\(\);[\s\S]*?\}, 60000\);/);
-  assert.doesNotMatch(child, /\}, 10000\);/);
+  // Only the lightweight session endpoint may poll faster. Full wallet, tasks
+  // and celebration reconciliation remains at 60 seconds.
+  const sessionPoll = child.slice(child.indexOf('let disposed = false;'), child.indexOf('}, 10000);'));
+  assert.match(sessionPoll, /apiRequest\('\/api\/child\/screen-session'\)/);
+  assert.match(sessionPoll, /sessionPollInFlightRef\.current/);
+  assert.match(sessionPoll, /version !== sessionActionVersion\.current/);
+  assert.doesNotMatch(sessionPoll, /api\/child\/(dashboard|tasks|celebration)/);
+  assert.match(sessionPoll, /if \(lastActiveSessionRef\.current && !res\?\.activeSession\) void loadDashboard\(\)/);
 
   assert.match(parent, /dashboardRefreshInFlightRef/);
   assert.match(parent, /if \(dashboardRefreshInFlightRef\.current\) return;/);
@@ -124,4 +131,18 @@ test('parent minute adjustment blocks repeat taps and requires a reason when ded
   assert.match(parent, /clientRequestId[,}:]/);
   assert.match(parent, /disabled=\{adjustingMinutes\}/);
   assert.match(parent, /required=\{adjustMinutesDelta < 0\}/);
+});
+
+test('parent stopwatch has no duration or balance restriction and exposes live stop controls', () => {
+  const timers = fs.readFileSync('web/src/components/ParentActiveTimers.tsx', 'utf8');
+  assert.match(parent, /התחל ניצול זמן/);
+  assert.match(parent, /!usageIsTimer && <div>/);
+  assert.match(parent, /usageIsTimer \? \{\} : \{ minutes: usageMinutes \}/);
+  assert.match(parent, /usageIsTimer \? '\/api\/parent\/screen-session\/start'/);
+  assert.match(timers, /parent_unlimited/);
+  assert.match(timers, /control\(session, 'stop'\)/);
+  assert.match(timers, /control\(session, isRunning \? 'pause' : 'resume'\)/);
+  assert.match(timers, /walletBalance - Math\.ceil\(elapsed \/ 60\)/);
+  assert.match(child, /if \(unlimited \|\| activeSession\?\.status/);
+  assert.match(child, /unlimited \? baseElapsed \+ elapsedSinceLoad/);
 });
