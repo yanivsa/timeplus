@@ -382,6 +382,80 @@ export async function startScreenSession(
   return { success: true, id };
 }
 
+// A parent explicitly purchases a fixed-duration timer, even in debt.
+// Use the existing prepaid approved-session mode: expiry/stop must not charge again.
+export async function startParentScreenSession(
+  db: D1Database, familyId: string, childId: string, source: string,
+  minutes: number, clientRequestId: string
+): Promise<{ success: boolean; id?: string; error?: string }> {
+  if (!Number.isSafeInteger(minutes) || minutes < 1 || minutes > 1440 ||
+      !ALLOWED_SELF_SOURCES.has(source) || !/^[A-Za-z0-9._:-]{8,160}$/.test(clientRequestId)) {
+    return { success: false, error: 'פרטי הטיימר אינם תקינים (1–1440 דקות)' };
+  }
+  const child = await db.prepare(
+    'SELECT id FROM children WHERE id=? AND family_id=?'
+  ).bind(childId, familyId).first();
+  if (!child) return { success: false, error: 'הילד לא נמצא' };
+
+  const requestId = `parent-timer:${familyId}:${clientRequestId}`;
+  const sessionId = generateId();
+  const usageId = generateId();
+  const now = new Date().toISOString();
+  const seconds = minutes * 60;
+  const findExisting = () => db.prepare(
+    'SELECT id, child_id, source, allocated_seconds FROM screen_sessions WHERE screen_time_request_id=? AND family_id=?'
+  ).bind(requestId, familyId).first<{ id: string; child_id: string; source: string; allocated_seconds: number }>();
+  const existingResult = (row: { id: string; child_id: string; source: string; allocated_seconds: number }) =>
+    row.child_id === childId && row.source === source && row.allocated_seconds === seconds
+      ? { success: true, id: row.id }
+      : { success: false, error: 'מזהה הבקשה כבר שימש לטיימר אחר' };
+  const existing = await findExisting();
+  if (existing) return existingResult(existing);
+
+  try {
+    // The unique active-session index and request id protect against racing
+    // starts. D1 rolls back ALL ledger and wallet writes if either conflicts.
+    await db.batch([
+      db.prepare(
+        `INSERT INTO screen_time_requests
+         (id,family_id,child_id,requested_minutes,approved_minutes,source,status,requested_at,reviewed_at,reviewed_by)
+         VALUES (?,?,?,?,?,?,'approved',?,?,'parent')`
+      ).bind(requestId, familyId, childId, minutes, minutes, source, now, now),
+      db.prepare(
+        `INSERT INTO screen_sessions
+         (id,family_id,child_id,screen_time_request_id,source,allocated_seconds,remaining_seconds,status,started_at,last_resumed_at,created_at,updated_at)
+         VALUES (?,?,?,?,?,?,?,'running',?,?,?,?)`
+      ).bind(sessionId, familyId, childId, requestId, source, seconds, seconds, now, now, now, now),
+      db.prepare(
+        `UPDATE children SET available_minutes=available_minutes-?, updated_at=?
+         WHERE id=? AND family_id=?`
+      ).bind(minutes, now, childId, familyId),
+      db.prepare(
+        `INSERT INTO screen_usage_logs
+         (id,family_id,child_id,screen_time_request_id,source,minutes,reason,created_by,created_at)
+         VALUES (?,?,?,?,?,?,'הפעלת טיימר באישור הורה','parent',?)`
+      ).bind(usageId, familyId, childId, requestId, source, minutes, now),
+      db.prepare(
+        `INSERT INTO minute_transactions
+         (id,family_id,child_id,type,amount,balance_after,reason,screen_usage_log_id,screen_time_request_id,created_by,created_at)
+         SELECT ?,?,id,'spend',?,available_minutes,?,?,?,'parent',? FROM children
+         WHERE id=? AND family_id=?`
+      ).bind(generateId(), familyId, -minutes, 'זמן מסך באישור הורה', usageId, requestId, now, childId, familyId),
+      db.prepare(
+        `INSERT INTO audit_log
+         (id,family_id,actor_type,actor_id,action,entity_type,entity_id,metadata_json,created_at)
+         VALUES (?,?,'parent','parent','parent_screen_usage_started','screen_session',?,?,?)`
+      ).bind(generateId(), familyId, sessionId, JSON.stringify({ minutes, source, clientRequestId }), now),
+    ]);
+  } catch (error) {
+    const retry = await findExisting();
+    if (retry) return existingResult(retry);
+    if (isActiveSessionConflict(error)) return { success: false, error: 'כבר קיים טיימר פעיל' };
+    throw error;
+  }
+  return { success: true, id: sessionId };
+}
+
 export async function startSelfScreenSession(
   db: D1Database,
   familyId: string,

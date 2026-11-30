@@ -39,6 +39,7 @@ import {
   getFamilyActiveScreenSessions,
   startScreenSession,
   startSelfScreenSession,
+  startParentScreenSession,
   pauseScreenSession,
   resumeScreenSession,
   stopScreenSession,
@@ -645,6 +646,19 @@ export default {
       // --- PARENT ROUTES (Restricted to role === 'parent') ---
       if (user.role !== 'parent') {
         return errorJson('פעולה זו מורשית להורים בלבד', 403);
+      }
+
+      if (pathname === '/api/parent/screen-session/start' && method === 'POST') {
+        const body = await request.json().catch(() => null) as any;
+        if (typeof body?.childId !== 'string' || typeof body?.source !== 'string' ||
+            typeof body?.minutes !== 'number' || typeof body?.clientRequestId !== 'string') {
+          return errorJson('פרטי הטיימר אינם תקינים', 400);
+        }
+        const result = await startParentScreenSession(
+          env.DB, user.familyId, body.childId, body.source, body.minutes, body.clientRequestId
+        );
+        if (!result.success) return errorJson(result.error || 'הפעלת הטיימר נכשלה', 400);
+        return json({ ...result, message: 'זמן המסך אושר והטיימר הופעל' });
       }
 
       if (pathname === '/api/parent/dashboard' && method === 'GET') {

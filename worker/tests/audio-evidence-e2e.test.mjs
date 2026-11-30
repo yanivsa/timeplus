@@ -144,6 +144,37 @@ test('end to end: audio upload, rejection checks, protected parent playback and 
     assert.equal(reviewed.submission.verification_status, 'verified');
     const again = await request(mediaPath, { token: parentToken });
     assert.equal(again.status, 200, 'Playback still works after approval');
+
+    // Isolated local end-to-end regression: a parent may start a prepaid timer
+    // in debt, whereas a child cannot create one or bypass the self-start gate.
+    const post = (path, token, data) => request(path, { token, method: 'POST', data });
+    const timerPath = '/api/parent/screen-session/start';
+    const timer = { childId: 'audio_qa_child', source: 'tv', minutes: 20, clientRequestId: 'qa-parent-timer-001' };
+    const wallet = await responseJson(await post('/api/parent/usage/log', parentToken, {
+      childId: timer.childId, source: 'tv', minutes: 13, clientRequestId: 'qa-debt-setup-001',
+    }), 200);
+    assert.equal(wallet.newBalance, -10);
+    await responseJson(await post(timerPath, undefined, timer), 401);
+    await responseJson(await post(timerPath, childToken, timer), 403);
+    await responseJson(await post('/api/child/screen-session/self-start', childToken, { source: 'tv' }), 400);
+    await responseJson(await post(timerPath, parentToken, { ...timer, childId: 'non-family-child' }), 400);
+    await responseJson(await post(timerPath, parentToken, { ...timer, minutes: 0 }), 400);
+    const started = await responseJson(await post(timerPath, parentToken, timer), 200);
+    assert.ok(started.id);
+    const replay = await responseJson(await post(timerPath, parentToken, timer), 200);
+    assert.equal(replay.id, started.id);
+    await responseJson(await post(timerPath, parentToken, { ...timer, minutes: 21 }), 400);
+    await responseJson(await post(timerPath, parentToken, { ...timer, clientRequestId: 'qa-parent-timer-002' }), 400);
+    const active = await responseJson(await request('/api/child/screen-session', { token: childToken }), 200);
+    assert.equal(active.activeSession.id, started.id);
+    assert.equal(active.activeSession.mode, 'approved');
+    assert.equal(active.activeSession.allocated_seconds, 1200);
+    const dashboard = await responseJson(await request('/api/child/dashboard', { token: childToken }), 200);
+    assert.equal(dashboard.wallet.availableMinutes, -30);
+    await responseJson(await post('/api/child/screen-session/stop', childToken, {}), 200);
+    const stopped = await responseJson(await request('/api/child/dashboard', { token: childToken }), 200);
+    assert.equal(stopped.wallet.availableMinutes, -30, 'Approved session must not charge twice');
+
   } finally {
     // Wrangler may spawn workerd; terminate the entire dedicated process group.
     try { process.kill(-server.pid, 'SIGTERM'); } catch { server.kill('SIGTERM'); }

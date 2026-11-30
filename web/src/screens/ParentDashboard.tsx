@@ -131,6 +131,7 @@ export const ParentDashboard: React.FC = () => {
   const adjustRequestIdRef = useRef<string | null>(null);
 
   const [usageModalChild, setUsageModalChild] = useState<ChildSummary | null>(null);
+  const [usageIsTimer, setUsageIsTimer] = useState(false);
   const [usageMinutes, setUsageMinutes] = useState<number>(30);
   const [usageSource, setUsageSource] = useState('playstation');
   const [usageReason, setUsageReason] = useState('');
@@ -455,7 +456,7 @@ export const ParentDashboard: React.FC = () => {
     usageRequestIdRef.current = clientRequestId;
 
     try {
-      const res = await apiRequest('/api/parent/usage/log', {
+      const res = await apiRequest(usageIsTimer ? '/api/parent/screen-session/start' : '/api/parent/usage/log', {
         method: 'POST',
         body: JSON.stringify({
           childId: usageModalChild.id,
@@ -1073,6 +1074,7 @@ export const ParentDashboard: React.FC = () => {
                   <button
                     onClick={() => {
                       audio.playTap();
+                      setUsageIsTimer(false);
                       setUsageModalChild(child);
                       setUsageMinutes(30);
                       setUsageReason('');
@@ -1084,6 +1086,21 @@ export const ParentDashboard: React.FC = () => {
                     <span>רשום ניצול מסך</span>
                   </button>
                 </div>
+
+                <button
+                  onClick={() => {
+                    setUsageIsTimer(true);
+                    setUsageModalChild(child);
+                    setUsageMinutes(30);
+                    setUsageReason('');
+                    usageRequestIdRef.current = null;
+                  }}
+                  disabled={activeScreenSessions.some((session) => session.child_id === child.id)}
+                  className="w-full py-2 px-3 rounded-xl bg-cyan-950/40 border border-cyan-500/40 text-cyan-200 font-bold text-xs flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  <Clock className="h-4 w-4" />
+                  התחל ניצול זמן (גם במינוס)
+                </button>
 
                 {/* Direct link button to full details */}
                 <button
@@ -1767,7 +1784,7 @@ export const ParentDashboard: React.FC = () => {
           <div className="w-full max-w-sm max-h-[90vh] overflow-y-auto rounded-3xl bg-night-900 border border-purple-500/40 p-6 shadow-2xl">
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-bold text-base text-gold-300 font-cinzel">
-                רישום ניצול מסך · {usageModalChild.name}
+                {usageIsTimer ? 'הפעלת טיימר באישור הורה' : 'רישום ניצול מסך'} · {usageModalChild.name}
               </h3>
               <button
                 onClick={() => {
@@ -1783,11 +1800,13 @@ export const ParentDashboard: React.FC = () => {
             <form onSubmit={handleLogUsage} className="space-y-4">
               <div>
                 <label className="block text-xs font-semibold text-purple-200 mb-1.5">
-                  דקות שנוצלו
+                  {usageIsTimer ? 'דקות להפעלת הטיימר' : 'דקות שנוצלו'}
                 </label>
                 <input
                   type="number"
                   min="1"
+                  max={usageIsTimer ? 1440 : undefined}
+                  disabled={loggingUsage}
                   value={usageMinutes}
                   onChange={(e) => setUsageMinutes(Number(e.target.value))}
                   required
@@ -1799,6 +1818,7 @@ export const ParentDashboard: React.FC = () => {
                 <label className="block text-xs font-semibold text-purple-200 mb-1.5">מכשיר / מקור</label>
                 <select
                   value={usageSource}
+                  disabled={loggingUsage}
                   onChange={(e) => setUsageSource(e.target.value)}
                   className="w-full rounded-xl bg-night-950 border border-purple-500/30 p-3 text-sm text-white focus:outline-none focus:border-gold-400"
                 >
@@ -1813,6 +1833,12 @@ export const ParentDashboard: React.FC = () => {
                 </select>
               </div>
 
+              {usageIsTimer ? (
+                <p className="text-xs text-amber-200" role="note">
+                  יתרה צפויה: {(children.find((c) => c.id === usageModalChild.id) ?? usageModalChild).wallet.availableMinutes - usageMinutes} דקות.
+                  מלוא הזמן המאושר ינוכה מיד, גם אם היתרה שלילית.
+                </p>
+              ) : (
               <div>
                 <label className="block text-xs font-semibold text-purple-200 mb-1.5">הערה (אופציונלי)</label>
                 <input
@@ -1824,12 +1850,13 @@ export const ParentDashboard: React.FC = () => {
                 />
               </div>
 
-                            <button
+              )}
+              <button
                 type="submit"
                 disabled={loggingUsage}
                 className="w-full py-3 rounded-2xl font-bold text-night-950 bg-gradient-to-r from-gold-400 to-amber-400 hover:from-gold-300 transition text-sm shadow-md disabled:opacity-60 disabled:cursor-not-allowed"
               >
-                {loggingUsage ? 'רושם…' : 'אישור ורישום ניצול'}
+                {loggingUsage ? 'מעדכן…' : usageIsTimer ? 'אישור והפעלת טיימר' : 'אישור ורישום ניצול'}
               </button>
             </form>
           </div>
@@ -2558,6 +2585,7 @@ export const ParentDashboard: React.FC = () => {
 
               <button
                 onClick={() => {
+                  setUsageIsTimer(false);
                   setUsageModalChild(selectedChildDetails.child);
                   setUsageMinutes(30);
                   setUsageReason('');
