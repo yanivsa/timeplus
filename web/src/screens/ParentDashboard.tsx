@@ -124,7 +124,7 @@ export const ParentDashboard: React.FC = () => {
 
   // Modals state
   const [adjustModalChild, setAdjustModalChild] = useState<ChildSummary | null>(null);
-  const [adjustMinutesDelta, setAdjustMinutesDelta] = useState<number>(15);
+  const [adjustMinutesDelta, setAdjustMinutesDelta] = useState<number>(10);
   const [adjustReason, setAdjustReason] = useState('');
   const [adjustingMinutes, setAdjustingMinutes] = useState(false);
   const adjustingMinutesRef = useRef(false);
@@ -1066,7 +1066,7 @@ export const ParentDashboard: React.FC = () => {
                     onClick={() => {
                       audio.playTap();
                       setAdjustModalChild(child);
-                      setAdjustMinutesDelta(15);
+                      setAdjustMinutesDelta(10);
                       setAdjustReason('');
                       adjustRequestIdRef.current = null;
                     }}
@@ -2576,7 +2576,7 @@ export const ParentDashboard: React.FC = () => {
               <button
                 onClick={() => {
                   setAdjustModalChild(selectedChildDetails.child);
-                  setAdjustMinutesDelta(15);
+                  setAdjustMinutesDelta(10);
                   setAdjustReason('');
                   adjustRequestIdRef.current = null;
                 }}
