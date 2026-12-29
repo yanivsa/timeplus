@@ -1489,12 +1489,12 @@ export default {
     const expiredSessions = await finalizeExpiredScreenSessions(env.DB);
 
     for (const session of expiredSessions) {
-      await sendParentTimerNotification(env, {
+      ctx.waitUntil(sendParentTimerNotification(env, {
         familyId: session.familyId,
         childId: session.childId,
         sessionId: session.id,
         action: 'expired',
-      });
+      }));
       await sendNotification(env.DB, env, {
         familyId: session.familyId,
         recipientRole: 'child',

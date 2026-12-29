@@ -113,6 +113,8 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ userRole }) 
 
   const loadTimerPreference = async () => {
     if (userRole !== 'parent' || timerPreferenceBusy.current) return;
+    timerPreferenceBusy.current = true;
+    setTimerNotifications(null);
     setTimerPreferenceError('');
     try {
       const result = await apiRequest<{ enabled: boolean }>('/api/parent/timer-notifications');
@@ -120,6 +122,8 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ userRole }) 
       setTimerNotifications(result.enabled);
     } catch {
       setTimerPreferenceError('לא ניתן לטעון את הגדרות השעון. נסה שוב.');
+    } finally {
+      timerPreferenceBusy.current = false;
     }
   };
 

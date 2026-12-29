@@ -161,3 +161,71 @@ test('parent timer notifications are scoped and triggered after successful child
   assert.ok(bell.includes("userRole === 'parent'"));
   assert.ok(bell.includes('checked={timerNotifications === true}'));
 });
+
+
+test('timer notification dispatch handles opt-out, duplicate events, child isolation and real duration', async () => {
+  const ts = (await import('typescript')).default;
+  const vm = await import('node:vm');
+  const compiled = ts.transpileModule(read('../src/timer-notifications.ts'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const sent = [];
+  const claimed = new Set();
+  const preferences = new Map([['family-a', 1], ['family-b', 0]]);
+  let sequence = 0;
+  const child = { name: 'אורי', available_minutes: 40, allocated_seconds: 3900 };
+  const db = {
+    prepare(sql) {
+      return { bind(...args) { return {
+        async first() {
+          if (sql.startsWith('SELECT timer_notifications_enabled')) return { timer_notifications_enabled: preferences.get(args[0]) };
+          if (sql.startsWith('SELECT c.name')) return args[0] === 'child-a' && args[1] === 'family-a' && args[2] === 'session-a' ? child : null;
+          throw new Error('unexpected query: ' + sql);
+        },
+        async run() {
+          if (sql.startsWith('UPDATE family_settings')) {
+            preferences.set(args[2], args[0]); return { meta: { changes: 1 } };
+          }
+          if (sql.startsWith('INSERT OR IGNORE INTO notifications')) {
+            if (claimed.has(args[0]) || preferences.get(args[7]) !== 1) return { meta: { changes: 0 } };
+            claimed.add(args[0]); return { meta: { changes: 1 } };
+          }
+          throw new Error('unexpected write: ' + sql);
+        },
+      }; } };
+    },
+  };
+  const exports = {};
+  vm.runInNewContext(compiled, {
+    exports,
+    require: (name) => name === './crypto' ? { generateId: () => 'event-' + (++sequence) } :
+      name === './notifications' ? { sendNotification: async (_db, _env, params) => sent.push(params) } : {},
+    console: { error: (...args) => { throw new Error(args.join(' ')); } },
+  });
+  const env = { DB: db };
+  const base = { familyId: 'family-a', childId: 'child-a', sessionId: 'session-a' };
+  const dispatch = (action, details = {}) => exports.sendParentTimerNotification(env, { ...base, action, ...details });
+  await Promise.all([dispatch('started'), dispatch('started')]);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].recipientRole, 'parent');
+  assert.equal(sent[0].familyId, 'family-a');
+  assert.match(sent[0].message, /40 דקות/);
+  await dispatch('paused');
+  await dispatch('resumed');
+  await dispatch('paused');
+  await dispatch('resumed');
+  assert.equal(new Set(sent.map(n => n.notificationId)).size, 5);
+  await dispatch('stopped', { elapsedSeconds: 1505, balance: 35 });
+  assert.match(sent.at(-1).message, /25 דקות ו-5 שניות/);
+  assert.match(sent.at(-1).message, /35 דקות/);
+  await Promise.all([dispatch('expired'), dispatch('expired')]);
+  assert.equal(sent.length, 7);
+  assert.match(sent.at(-1).message, /65 דקות ו-0 שניות/);
+  await dispatch('started', { childId: 'foreign-child' });
+  await dispatch('started', { familyId: 'family-b' });
+  await exports.setTimerNotificationPreference(db, 'family-a', false);
+  assert.equal(await exports.getTimerNotificationPreference(db, 'family-a'), false);
+  await dispatch('paused');
+  assert.equal(sent.length, 7);
+  await exports.setTimerNotificationPreference(db, 'family-a', true);
+  await dispatch('resumed');
+  assert.equal(sent.length, 8);
+});

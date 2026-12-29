@@ -288,7 +288,9 @@ async function sendFcmNotifications(
         },
       };
 
-      if (type !== 'screen_time_up') {
+      // Timer activity events are data-only too: avoid Firebase notification
+      // collapse coalescing consecutive events from different children.
+      if (type !== 'screen_time_up' && !type.startsWith('screen_timer_')) {
         fcmMessage.notification = {
           title,
           body: message,
