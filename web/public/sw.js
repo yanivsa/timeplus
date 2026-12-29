@@ -21,7 +21,8 @@ self.addEventListener('push', (event) => {
     body: payload.body || '',
     icon: '/favicon.svg',
     badge: '/favicon.svg',
-    tag: payload.type || 'timeplus-notification',
+    tag: typeof payload.type === 'string' && payload.type.startsWith('screen_timer_') && payload.notificationId
+      ? payload.notificationId : payload.type || 'timeplus-notification',
     data: {
       url: payload.url || '/',
       notificationId: payload.notificationId,

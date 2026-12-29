@@ -6,12 +6,13 @@ export interface SendNotificationParams {
   familyId: string;
   recipientRole: UserRole;
   recipientChildId?: string | null;
-  type: 'screen_request' | 'task_submitted' | 'screen_approved' | 'screen_rejected' | 'task_approved' | 'task_rejected' | 'manual_bonus' | 'screen_time_up' | 'evidence_submitted';
+  type: 'screen_request' | 'task_submitted' | 'screen_approved' | 'screen_rejected' | 'task_approved' | 'task_rejected' | 'manual_bonus' | 'screen_time_up' | 'evidence_submitted' | 'screen_timer_started' | 'screen_timer_paused' | 'screen_timer_resumed' | 'screen_timer_stopped' | 'screen_timer_expired';
   title: string;
   message: string;
   entityType?: string;
   entityId?: string;
   skipDbInsert?: boolean;
+  notificationId?: string;
 }
 
 let fcmAccessTokenCache: { token: string; expiresAt: number } | null = null;
@@ -287,7 +288,9 @@ async function sendFcmNotifications(
         },
       };
 
-      if (type !== 'screen_time_up') {
+      // Timer activity events are data-only too: avoid Firebase notification
+      // collapse coalescing consecutive events from different children.
+      if (type !== 'screen_time_up' && !type.startsWith('screen_timer_')) {
         fcmMessage.notification = {
           title,
           body: message,
@@ -328,7 +331,7 @@ export async function sendNotification(
 ) {
   const { familyId, recipientRole, recipientChildId, type, title, message, entityType, entityId } = params;
   const now = new Date().toISOString();
-  const notificationId = generateId();
+  const notificationId = params.notificationId || generateId();
 
   // 1. Record In-App notification in DB (if not already recorded)
   if (!params.skipDbInsert) {

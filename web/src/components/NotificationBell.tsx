@@ -19,6 +19,7 @@ import {
   getCurrentPushSubscription,
 } from '../services/push';
 import { audio } from '../services/audio';
+import { apiRequest } from '../services/api';
 
 interface NotificationBellProps {
   userRole: 'parent' | 'child';
@@ -32,6 +33,10 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ userRole }) 
   const [isSubscribed, setIsSubscribed] = useState(false);
   const [pushSupported, setPushSupported] = useState(false);
   const [subscribing, setSubscribing] = useState(false);
+  const [timerNotifications, setTimerNotifications] = useState<boolean | null>(null);
+  const [savingTimerNotifications, setSavingTimerNotifications] = useState(false);
+  const [timerPreferenceError, setTimerPreferenceError] = useState('');
+  const timerPreferenceBusy = useRef(false);
   const panelRef = useRef<HTMLDivElement>(null);
   const notificationRefreshInFlightRef = useRef(false);
 
@@ -106,12 +111,51 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ userRole }) 
     }
   };
 
+  const loadTimerPreference = async () => {
+    if (userRole !== 'parent' || timerPreferenceBusy.current) return;
+    timerPreferenceBusy.current = true;
+    setTimerNotifications(null);
+    setTimerPreferenceError('');
+    try {
+      const result = await apiRequest<{ enabled: boolean }>('/api/parent/timer-notifications');
+      if (typeof result.enabled !== 'boolean') throw new Error('Invalid timer preference');
+      setTimerNotifications(result.enabled);
+    } catch {
+      setTimerPreferenceError('לא ניתן לטעון את הגדרות השעון. נסה שוב.');
+    } finally {
+      timerPreferenceBusy.current = false;
+    }
+  };
+
+  const changeTimerPreference = async (enabled: boolean) => {
+    if (timerPreferenceBusy.current) return;
+    timerPreferenceBusy.current = true;
+    setSavingTimerNotifications(true);
+    setTimerPreferenceError('');
+    try {
+      const result = await apiRequest<{ enabled: boolean }>('/api/parent/timer-notifications', {
+        method: 'PUT',
+        body: JSON.stringify({ enabled }),
+      });
+      if (typeof result.enabled !== 'boolean') throw new Error('Invalid timer preference');
+      setTimerNotifications(result.enabled);
+    } catch {
+      setTimerPreferenceError('שמירת ההגדרה נכשלה. נסה שוב.');
+    } finally {
+      timerPreferenceBusy.current = false;
+      setSavingTimerNotifications(false);
+    }
+  };
+
   const handleToggle = () => {
     audio.playTap();
     const opening = !isOpen;
     setIsOpen(opening);
 
-    if (opening) void loadData();
+    if (opening) {
+      void loadData();
+      void loadTimerPreference();
+    }
 
     if (opening && unreadCount > 0) {
       void handleMarkAllRead();
@@ -229,6 +273,30 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ userRole }) 
           ) : (
             <div className="my-2.5 p-2.5 rounded-xl bg-amber-950/30 border border-amber-500/30 text-[11px] text-amber-200">
               הדפדפן הזה אינו מאפשר Web Push במצב הנוכחי.
+            </div>
+          )}
+
+          {userRole === 'parent' && (
+            <div className="my-2.5 p-2.5 rounded-xl bg-night-950 border border-purple-500/20 text-xs">
+              <label className="flex items-center justify-between gap-3 text-white">
+                <span>
+                  <span className="block font-bold">התראות שעון הילדים</span>
+                  <span className="block text-[11px] text-purple-300 mt-1">הפעלה, השהיה, חידוש, עצירה וסיום זמן — לכל הילדים במשפחה</span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={timerNotifications === true}
+                  disabled={timerNotifications === null || savingTimerNotifications}
+                  onChange={(e) => void changeTimerPreference(e.target.checked)}
+                  className="h-5 w-5 shrink-0 accent-purple-500 disabled:opacity-50"
+                />
+              </label>
+              {timerPreferenceError && (
+                <div role="alert" className="mt-2 text-[11px] text-red-300">
+                  {timerPreferenceError}
+                  {timerNotifications === null && <button type="button" onClick={() => void loadTimerPreference()} className="ms-2 underline">נסה שוב</button>}
+                </div>
+              )}
             </div>
           )}
 
