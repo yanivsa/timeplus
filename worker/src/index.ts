@@ -55,6 +55,7 @@ import {
   markNotificationsAsRead,
   sendNotification,
 } from './notifications';
+import { getTimerNotificationPreference, setTimerNotificationPreference, sendParentTimerNotification } from './timer-notifications';
 
 function json(data: unknown, status = 200, extraHeaders: HeadersInit = {}): Response {
   const headers = new Headers({
@@ -491,6 +492,7 @@ export default {
         const source = String(body.source || 'other');
         const result = await startSelfScreenSession(env.DB, user.familyId, user.id, source);
         if (!result.success) return errorJson(result.error || 'לא ניתן להתחיל ניצול זמן', 400);
+        if (result.id) ctx.waitUntil(sendParentTimerNotification(env, { familyId: user.familyId, childId: user.id, sessionId: result.id, action: 'started' }));
         return json({ ...result, ...(await getScreenSessionState(env.DB, user.familyId, user.id)) });
       }
 
@@ -499,6 +501,7 @@ export default {
         const body = (await request.json().catch(() => ({}))) as any;
         const result = await startScreenSession(env.DB, user.familyId, user.id, String(body.requestId || ''));
         if (!result.success) return errorJson(result.error || 'לא ניתן להפעיל את הטיימר', 400);
+        if (result.id) ctx.waitUntil(sendParentTimerNotification(env, { familyId: user.familyId, childId: user.id, sessionId: result.id, action: 'started' }));
         return json({ success: true, ...(await getScreenSessionState(env.DB, user.familyId, user.id)) });
       }
 
@@ -506,6 +509,7 @@ export default {
         if (user.role !== 'child') return errorJson('הטיימר זמין לחשבון ילד בלבד', 403);
         const result = await pauseScreenSession(env.DB, user.familyId, user.id);
         if (!result.success) return errorJson(result.error || 'לא ניתן להשהות את הטיימר', 400);
+        if (result.status === 'paused' && result.id) ctx.waitUntil(sendParentTimerNotification(env, { familyId: user.familyId, childId: user.id, sessionId: result.id, action: 'paused' }));
         return json({ success: true, ...(await getScreenSessionState(env.DB, user.familyId, user.id)) });
       }
 
@@ -513,6 +517,7 @@ export default {
         if (user.role !== 'child') return errorJson('הטיימר זמין לחשבון ילד בלבד', 403);
         const result = await resumeScreenSession(env.DB, user.familyId, user.id);
         if (!result.success) return errorJson(result.error || 'לא ניתן להמשיך את הטיימר', 400);
+        if (result.id) ctx.waitUntil(sendParentTimerNotification(env, { familyId: user.familyId, childId: user.id, sessionId: result.id, action: 'resumed' }));
         return json({ success: true, ...(await getScreenSessionState(env.DB, user.familyId, user.id)) });
       }
 
@@ -520,6 +525,7 @@ export default {
         if (user.role !== 'child') return errorJson('הטיימר זמין לחשבון ילד בלבד', 403);
         const result = await stopScreenSession(env.DB, user.familyId, user.id);
         if (!result.success) return errorJson(result.error || 'לא ניתן לעצור את הטיימר', 400);
+        if (result.id) ctx.waitUntil(sendParentTimerNotification(env, { familyId: user.familyId, childId: user.id, sessionId: result.id, action: 'stopped', elapsedSeconds: result.elapsedSeconds, balance: result.newBalance }));
         return json({ ...result, ...(await getScreenSessionState(env.DB, user.familyId, user.id)) });
       }
 
@@ -646,6 +652,17 @@ export default {
       // --- PARENT ROUTES (Restricted to role === 'parent') ---
       if (user.role !== 'parent') {
         return errorJson('פעולה זו מורשית להורים בלבד', 403);
+      }
+
+      if (pathname === '/api/parent/timer-notifications' && method === 'GET') {
+        return json({ enabled: await getTimerNotificationPreference(env.DB, user.familyId) });
+      }
+
+      if (pathname === '/api/parent/timer-notifications' && method === 'PUT') {
+        const body = await request.json().catch(() => null) as any;
+        if (typeof body?.enabled !== 'boolean') return errorJson('הגדרת התראות אינה תקינה', 400);
+        await setTimerNotificationPreference(env.DB, user.familyId, body.enabled);
+        return json({ enabled: body.enabled });
       }
 
       if (pathname === '/api/parent/screen-session/start' && method === 'POST') {
@@ -1472,6 +1489,12 @@ export default {
     const expiredSessions = await finalizeExpiredScreenSessions(env.DB);
 
     for (const session of expiredSessions) {
+      await sendParentTimerNotification(env, {
+        familyId: session.familyId,
+        childId: session.childId,
+        sessionId: session.id,
+        action: 'expired',
+      });
       await sendNotification(env.DB, env, {
         familyId: session.familyId,
         recipientRole: 'child',

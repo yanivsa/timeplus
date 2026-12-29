@@ -138,3 +138,26 @@ test('evidence decisions dispatch push without duplicating in-app notification r
 test('Android runtime QA runs automatically on pushes to main', () => {
   assert.match(source.runtimeQa, /push:[\s\S]*branches:[\s\S]*- main/);
 });
+
+
+test('parent timer notifications are scoped and triggered after successful child transitions', () => {
+  const helper = read('../src/timer-notifications.ts');
+  const bell = read('../../web/src/components/NotificationBell.tsx');
+  const migration = read('../migrations/0012_parent_timer_notifications.sql');
+  for (const [route, action] of [['self-start','started'],['start','started'],['pause','paused'],['resume','resumed'],['stop','stopped']]) {
+    const block = source.index.split("pathname === '/api/child/screen-session/" + route + "'")[1].split('return json')[0];
+    assert.ok(block.indexOf('if (!result.success)') < block.indexOf('sendParentTimerNotification'));
+    assert.ok(block.includes("action: '" + action + "'"));
+    assert.ok(block.includes('familyId: user.familyId, childId: user.id'));
+  }
+  assert.ok(source.index.includes("result.status === 'paused' && result.id"));
+  assert.ok(source.index.includes("action: 'expired'"));
+  assert.ok(source.index.indexOf("if (user.role !== 'parent')") < source.index.indexOf("pathname === '/api/parent/timer-notifications'"));
+  assert.ok(helper.includes('INSERT OR IGNORE INTO notifications'));
+  assert.ok(helper.includes('timer_notifications_enabled=1'));
+  assert.ok(helper.includes("recipientRole: 'parent'"));
+  assert.ok(helper.includes('skipDbInsert: true, notificationId'));
+  assert.ok(migration.includes('DEFAULT 1 CHECK'));
+  assert.ok(bell.includes("userRole === 'parent'"));
+  assert.ok(bell.includes('checked={timerNotifications === true}'));
+});

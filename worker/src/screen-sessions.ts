@@ -490,7 +490,7 @@ async function stopParentUnlimitedSession(db: D1Database, row: SessionRow, remai
   if (!Number(result[0]?.meta?.changes || 0)) return { success: false, error: 'הטיימר כבר הסתיים או השתנה' };
   const child = await db.prepare('SELECT available_minutes FROM children WHERE id=? AND family_id=?')
     .bind(row.child_id, row.family_id).first<{ available_minutes: number }>();
-  return { success: true, remainingSeconds: 0, mode: 'parent_unlimited', spentMinutes, newBalance: child?.available_minutes };
+  return { success: true, id: row.id, elapsedSeconds: elapsedNow(row, remaining), remainingSeconds: 0, mode: 'parent_unlimited', spentMinutes, newBalance: child?.available_minutes };
 }
 
 export async function startSelfScreenSession(
@@ -588,7 +588,7 @@ export async function pauseScreenSession(db: D1Database, familyId: string, child
     return { success: false, error: 'הטיימר השתנה, נסה שוב' };
   }
 
-  return { success: true, remainingSeconds: remaining, status: 'paused', spentMinutes: 0 };
+  return { success: true, id: row.id, remainingSeconds: remaining, status: 'paused', spentMinutes: 0 };
 }
 
 export async function resumeScreenSession(db: D1Database, familyId: string, childId: string, expectedId: string | null = null) {
@@ -609,7 +609,7 @@ export async function resumeScreenSession(db: D1Database, familyId: string, chil
      WHERE id=? AND status='paused' AND updated_at=?`
   ).bind(now, now, row.id, row.updated_at).run();
 
-  return Number(resumed?.meta?.changes || 0) > 0 ? { success: true } : { success: false, error: 'הטיימר השתנה, נסה שוב' };
+  return Number(resumed?.meta?.changes || 0) > 0 ? { success: true, id: row.id } : { success: false, error: 'הטיימר השתנה, נסה שוב' };
 }
 
 export async function stopScreenSession(db: D1Database, familyId: string, childId: string, expectedId: string | null = null) {
@@ -646,6 +646,8 @@ export async function stopScreenSession(db: D1Database, familyId: string, childI
 
     return {
       success: true,
+      id: row.id,
+      elapsedSeconds: elapsedNow(row, remaining),
       remainingSeconds: remaining,
       mode: row.mode || 'approved',
       spentMinutes: usage.spentMinutes,
